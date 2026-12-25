@@ -81,6 +81,38 @@ _NATIVE_ARCHES = frozendict(
 
 _KEYCTL_JOIN_SESSION_KEYRING = 1
 
+_X32_BIT = 0x40000000
+"""What x86_64's x32 ABI sets on a syscall's number (`__X32_SYSCALL_BIT`)."""
+
+_IO_URING_SETUP_SYSCALLS = (425, _X32_BIT | 425)
+"""`io_uring_setup`, the same number on every architecture of `_KEYRING_SYSCALLS`, and x32's,
+which names nothing elsewhere. Refused because a ring makes socket calls, `setsockopt` among
+them, that no seccomp filter sees."""
+
+_SETSOCKOPT_SYSCALLS = frozendict(
+    {
+        0xC000003E: (54, _X32_BIT | 54, _X32_BIT | 541),  # x86_64, then x32's two
+        0x40000003: (366,),  # i386
+        0xC00000B7: (208,),  # aarch64
+        0x40000028: (294,),  # arm
+        0xC00000F3: (208,),  # riscv64
+        0xC0000015: (339,),  # ppc64le
+        0x80000016: (366,),  # s390x
+    }
+)
+"""The numbers of `setsockopt`, by the same `AUDIT_ARCH_*` values as `_KEYRING_SYSCALLS`."""
+
+_SOCKETCALL = 102
+_SOCKETCALL_ARCHES = frozenset({0x40000003, 0xC0000015, 0x80000016})
+_SOCKETCALL_SETSOCKOPT = 14
+"""`socketcall(2)`, the architectures that have it (i386, ppc64le, s390x) and its call number
+for `setsockopt` (`<linux/net.h>`)."""
+
+_SOL_ALG = 279
+_ALG_SET_KEY_BY_KEY_SERIAL = 7
+"""The `setsockopt` level and option that key an `AF_ALG` socket from the keyring, by a key's
+serial number (`<linux/socket.h>`, `<linux/if_alg.h>`)."""
+
 _BPF_LOAD_WORD = 0x20
 _BPF_JUMP_IF_EQUAL = 0x15
 _BPF_RETURN = 0x06
@@ -88,7 +120,9 @@ _BPF_RETURN = 0x06
 
 _SECCOMP_NUMBER_OFFSET = 0
 _SECCOMP_ARCH_OFFSET = 4
-"""Where `struct seccomp_data` holds the syscall's number and its `AUDIT_ARCH_*`."""
+_SECCOMP_ARGS_OFFSET = 16
+"""Where `struct seccomp_data` holds the syscall's number, its `AUDIT_ARCH_*` and its six
+arguments, eight bytes each."""
 
 _SECCOMP_ALLOW = 0x7FFF0000
 _SECCOMP_REFUSE = 0x00050000 | errno.EPERM
@@ -161,18 +195,45 @@ def _make_undumpable() -> None:
         )
 
 
-def _keyring_filter() -> list[tuple[int, int, int, int]]:
-    """The seccomp filter, as `(code, jt, jf, k)` instructions: every syscall of
-    `_KEYRING_SYSCALLS` fails with `EPERM`, as does every syscall of an architecture it does
-    not list (whose numbers the filter cannot tell apart); every other is allowed."""
+def _rule(number: int, *conditions: tuple[int, int]) -> list[tuple[int, int, int, int]]:
+    """The filter's instructions for one syscall, run with the syscall's number loaded: syscall
+    `number` fails with `EPERM` when every `(argument, value)` of `conditions` holds (always,
+    with none) and is allowed otherwise; any other number falls through to what follows.
+
+    Only an argument's low 32 bits are compared: each one judged is an `int`, whose upper half
+    the kernel ignores and a caller may fill with anything.
+    """
+    low_word = 4 if sys.byteorder == "big" else 0
+    body: list[tuple[int, int, int, int]] = []
+    for index, (argument, value) in enumerate(conditions):
+        to_allow = 2 * (len(conditions) - index) - 1
+        offset = _SECCOMP_ARGS_OFFSET + 8 * argument + low_word
+        body.append((_BPF_LOAD_WORD, 0, 0, offset))
+        body.append((_BPF_JUMP_IF_EQUAL, 0, to_allow, value))
+    body.append((_BPF_RETURN, 0, 0, _SECCOMP_REFUSE))
+    if conditions:
+        body.append((_BPF_RETURN, 0, 0, _SECCOMP_ALLOW))
+    return [(_BPF_JUMP_IF_EQUAL, 0, len(body), number), *body]
+
+
+def _seccomp_filter() -> list[tuple[int, int, int, int]]:
+    """The seccomp filter, as `(code, jt, jf, k)` instructions. These fail with `EPERM`: every
+    syscall of `_KEYRING_SYSCALLS` and of `_IO_URING_SETUP_SYSCALLS`; `setsockopt` asking to key
+    an `AF_ALG` socket from the keyring by serial number; `socketcall` asking for any
+    `setsockopt`, whose arguments are in memory, where the filter cannot read them; and every
+    syscall of an architecture it does not list (whose numbers the filter cannot tell apart).
+    Every other is allowed."""
+    by_serial = ((1, _SOL_ALG), (2, _ALG_SET_KEY_BY_KEY_SERIAL))
     instructions = [(_BPF_LOAD_WORD, 0, 0, _SECCOMP_ARCH_OFFSET)]
-    for arch, numbers in _KEYRING_SYSCALLS.items():
+    for arch, keyring in _KEYRING_SYSCALLS.items():
         block = [(_BPF_LOAD_WORD, 0, 0, _SECCOMP_NUMBER_OFFSET)]
-        block += [
-            (_BPF_JUMP_IF_EQUAL, len(numbers) - index, 0, number)
-            for index, number in enumerate(numbers)
-        ]
-        block += [(_BPF_RETURN, 0, 0, _SECCOMP_ALLOW), (_BPF_RETURN, 0, 0, _SECCOMP_REFUSE)]
+        for number in (*keyring, *_IO_URING_SETUP_SYSCALLS):
+            block += _rule(number)
+        for number in _SETSOCKOPT_SYSCALLS[arch]:
+            block += _rule(number, *by_serial)
+        if arch in _SOCKETCALL_ARCHES:
+            block += _rule(_SOCKETCALL, (0, _SOCKETCALL_SETSOCKOPT))
+        block.append((_BPF_RETURN, 0, 0, _SECCOMP_ALLOW))
         instructions.append((_BPF_JUMP_IF_EQUAL, 0, len(block), arch))
         instructions += block
     instructions.append((_BPF_RETURN, 0, 0, _SECCOMP_REFUSE))
@@ -182,18 +243,20 @@ def _keyring_filter() -> list[tuple[int, int, int, int]]:
 def _close_keyrings() -> None:
     """Keep the command from the kernel's keyrings, before it exists (TASK-0062). No namespace
     holds them apart: this process inherited the session keyring of whoever started the jail,
-    and possessing it reads the keys in it. A no-op on Darwin, which has none.
+    and possessing it reads and uses the keys in it. A no-op on Darwin, which has none.
 
     Two things, on Linux. A new, empty session keyring of this jail's own, so nothing in the
     jail possesses the starter's, the kernel's own use of it on the command's behalf included.
-    Best effort: the kernel may have no keyrings, or the user no key quota left. Then the
-    guarantee: a seccomp filter, inherited by every process of the jail and never removable,
-    that refuses `add_key`, `request_key` and `keyctl`, so no key is read by its serial number
-    and none passes from one jail to another.
+    A kernel with no keyrings (`ENOSYS`) has nothing to leave behind; any other failure, a used
+    up key quota among them, refuses the command. Then a seccomp filter, inherited by every
+    process of the jail and never removable (`_seccomp_filter`): no `add_key`, `request_key` or
+    `keyctl`, so no key is read by its serial number and none passes from one jail to another;
+    no key put to use by its serial number through `AF_ALG`, which needs none of the three; and
+    no `io_uring`, which would do the same out of the filter's sight.
 
     Raises:
-        _NotProtectedError: this machine's syscall numbers are not listed, or `prctl` refused
-            the filter.
+        _NotProtectedError: this machine's syscall numbers are not listed, the jail could not
+            be given a session keyring of its own, or `prctl` refused the filter.
     """
     if sys.platform == "darwin":
         return
@@ -204,12 +267,19 @@ def _close_keyrings() -> None:
             "keep the command from the host's keys: add them to brig's supervisor"
         )
     libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall(
+    joined = libc.syscall(
         ctypes.c_long(_KEYRING_SYSCALLS[_NATIVE_ARCHES[machine]][2]),
         ctypes.c_long(_KEYCTL_JOIN_SESSION_KEYRING),
         None,
     )
-    instructions = _keyring_filter()
+    if joined == -1 and ctypes.get_errno() != errno.ENOSYS:
+        raise _NotProtectedError(
+            f"keyctl(KEYCTL_JOIN_SESSION_KEYRING) failed: {os.strerror(ctypes.get_errno())}: "
+            "the command would keep the session keyring brig was started with. Free some of "
+            "this user's key quota (/proc/key-users), or, where a seccomp filter around brig "
+            "refuses keyctl, let it through"
+        )
+    instructions = _seccomp_filter()
     array = (_BpfInstruction * len(instructions))(
         *(_BpfInstruction(*instruction) for instruction in instructions)
     )

@@ -4,7 +4,7 @@ title: A jailed process can read the session keyring of whoever started the jail
 status: To Do
 assignee: []
 created_date: 2026-11-10 17:16
-updated_date: '2026-12-25T14:40:00Z'
+updated_date: '2026-12-25T15:53:00Z'
 labels:
   - security
   - size-2
@@ -22,11 +22,17 @@ From bh-02's port onto bruk-io/brig v0.1.0, bh-02 TASK-0219 (high). Measured on 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 A jailed process cannot read keys in the session keyring of the process that started the jail, shown by a test with a control
-- [ ] #2 The measurement says whether a bare Linux host was exposed
+- [x] #2 The measurement says whether a bare Linux host was exposed
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
-Fixed on branch fix/session-keyring: the Linux supervisor gives each jail a session keyring of its own (best effort) and installs a seccomp filter that fails add_key, request_key and keyctl with EPERM for every process of the jail; tests/e2e/test_keyring_battery.py failed before the fix and passes after, with controls. AC #2 is only partly measured: the exposure was seen in a Docker container (seccomp unconfined, linuxkit 6.12, aarch64), not on a bare Linux host; nothing in the mechanism (keyring inherited across fork and exec, no namespace for it) depends on the container, so a bare host is expected to have been exposed. The x86_64 numbers are checked against the kernel headers, not yet run on an x86_64 kernel (CI does that). Left as is: /proc/keys in the jail still lists descriptions, not payloads, of keys the uid may view.
+Fixed on branch fix/session-keyring. The Linux supervisor gives each jail a session keyring of its own and refuses to start the command where the join fails for any reason but ENOSYS: a used up key quota, or a seccomp filter around brig that refuses keyctl (so a brig jail does not nest). A seccomp filter on every process of the jail fails with EPERM add_key, request_key, keyctl, a setsockopt keying AF_ALG by a key serial number, every setsockopt through socketcall (i386, ppc64le, s390x: the arguments are in memory), and io_uring_setup (a ring would make that setsockopt where no filter sees it).
+
+The session keyring and the three refused syscalls are not enough alone: AF_ALG puts a key to use by its serial number with none of them, a key its uid may search needs no possession, and a jail left holding the starter's keyring could use possessed keys that way.
+
+Measured with tests/e2e/test_keyring_battery.py on Ubuntu 24.04 6.8 kernels booted under QEMU with no container (x86_64 and aarch64, software emulation, unprivileged user), and in Docker Desktop (aarch64, where the AF_ALG cases skip). AC #2: a Linux host with no container was exposed (those VMs, not bare metal).
+
+Left as is: /proc/keys in the jail lists serial numbers and descriptions, not payloads, of keys the uid may view. A 32-bit interpreter on a 64-bit kernel calls the wrong number for the join. The ppc64le, s390x, riscv64 and 32-bit arm numbers are checked against kernel headers, not run.
 <!-- SECTION:NOTES:END -->
