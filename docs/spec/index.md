@@ -419,7 +419,15 @@ a value that means "unknown" is infra's own sentinel, translated at presentation
   Linux; `ptrace(PT_DENY_ATTACH, 0, 0, 0)` on Darwin) before the command
   exists, and the bwrap compile drops every capability (`--cap-drop ALL`): the command can
   neither reopen the supervisor's fds through `/proc/1` (absent on Darwin) nor ptrace it, so the
-  exit code the host reports is the one `waitpid(2)` gave (decision-0006, decision-0010).
+  exit code the host reports is the one `waitpid(2)` gave (decision-0006, decision-0010). On
+  Linux it also keeps the command from the kernel's keyrings, which no namespace holds apart
+  (TASK-0062): a session keyring of the jail's own, best effort, in place of the one inherited
+  from whoever started it, and a seccomp filter that fails `add_key`, `request_key` and `keyctl`
+  with `EPERM` for every process of the jail, so no program in it reads a key of the host's or
+  passes one to another jail. It refuses to start the command where it cannot install the filter,
+  a machine whose syscall numbers it does not list included. `/proc/keys` in the jail still lists
+  the description, never the payload, of each key the jail's uid may view. *Held by*
+  `tests/e2e/test_keyring_battery.py`.
 
 Not yet built: `tether.py` and `sandbox_exec.py`.
 

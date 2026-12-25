@@ -12,6 +12,7 @@ numbers and message shapes.
 """
 
 import ctypes
+import errno
 import json
 import os
 import signal
@@ -44,6 +45,72 @@ _PT_DENY_ATTACH = 31
 """`ptrace(2)`'s request number on Darwin (`<sys/ptrace.h>`): blocks any process from attaching
 to this process via `ptrace` or Mach task ports (decision-0010 item 2)."""
 
+_PR_SET_NO_NEW_PRIVS = 38
+_PR_SET_SECCOMP = 22
+_SECCOMP_MODE_FILTER = 2
+"""`prctl(2)`'s two options and the mode that install a seccomp filter (`<linux/prctl.h>`,
+`<linux/seccomp.h>`)."""
+
+_KEYRING_SYSCALLS = frozendict(
+    {
+        0xC000003E: (248, 249, 250, 0x400000F8, 0x400000F9, 0x400000FA),  # x86_64, then x32
+        0x40000003: (286, 287, 288),  # i386
+        0xC00000B7: (217, 218, 219),  # aarch64
+        0x40000028: (309, 310, 311),  # arm
+        0xC00000F3: (217, 218, 219),  # riscv64
+        0xC0000015: (269, 270, 271),  # ppc64le
+        0x80000016: (278, 279, 280),  # s390x
+    }
+)
+"""The numbers of `add_key`, `request_key` and `keyctl`, in that order, by the `AUDIT_ARCH_*`
+value (`<linux/audit.h>`) the kernel hands a seccomp filter with each syscall."""
+
+_NATIVE_ARCHES = frozendict(
+    {
+        "x86_64": 0xC000003E,
+        "i686": 0x40000003,
+        "aarch64": 0xC00000B7,
+        "armv7l": 0x40000028,
+        "armv8l": 0x40000028,
+        "riscv64": 0xC00000F3,
+        "ppc64le": 0xC0000015,
+        "s390x": 0x80000016,
+    }
+)
+"""The `_KEYRING_SYSCALLS` key of this process's own syscalls, by `os.uname().machine`."""
+
+_KEYCTL_JOIN_SESSION_KEYRING = 1
+
+_BPF_LOAD_WORD = 0x20
+_BPF_JUMP_IF_EQUAL = 0x15
+_BPF_RETURN = 0x06
+"""The three classic BPF instructions the filter is made of (`<linux/bpf_common.h>`)."""
+
+_SECCOMP_NUMBER_OFFSET = 0
+_SECCOMP_ARCH_OFFSET = 4
+"""Where `struct seccomp_data` holds the syscall's number and its `AUDIT_ARCH_*`."""
+
+_SECCOMP_ALLOW = 0x7FFF0000
+_SECCOMP_REFUSE = 0x00050000 | errno.EPERM
+"""`SECCOMP_RET_ALLOW`, and `SECCOMP_RET_ERRNO` with the errno the syscall fails with."""
+
+
+class _BpfInstruction(ctypes.Structure):
+    """`struct sock_filter`."""
+
+    _fields_ = [
+        ("code", ctypes.c_ushort),
+        ("jt", ctypes.c_ubyte),
+        ("jf", ctypes.c_ubyte),
+        ("k", ctypes.c_uint32),
+    ]
+
+
+class _BpfProgram(ctypes.Structure):
+    """`struct sock_fprog`."""
+
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(_BpfInstruction))]
+
 
 class _NoCommandError(Exception):
     """Raised when `_REQUEST_FD` closes before one `exec` request line arrives."""
@@ -54,7 +121,8 @@ class _NoCommandError(Exception):
 
 class _NotProtectedError(Exception):
     """Raised when this process cannot make itself non-dumpable, so the command would be able
-    to reach it (decision-0006): the supervisor refuses to start the command at all."""
+    to reach it (decision-0006), or cannot keep the command from the kernel's keyrings: the
+    supervisor refuses to start the command at all."""
 
 
 def _make_undumpable() -> None:
@@ -91,6 +159,67 @@ def _make_undumpable() -> None:
         raise _NotProtectedError(
             f"prctl(PR_SET_DUMPABLE, 0) failed: {os.strerror(ctypes.get_errno())}"
         )
+
+
+def _keyring_filter() -> list[tuple[int, int, int, int]]:
+    """The seccomp filter, as `(code, jt, jf, k)` instructions: every syscall of
+    `_KEYRING_SYSCALLS` fails with `EPERM`, as does every syscall of an architecture it does
+    not list (whose numbers the filter cannot tell apart); every other is allowed."""
+    instructions = [(_BPF_LOAD_WORD, 0, 0, _SECCOMP_ARCH_OFFSET)]
+    for arch, numbers in _KEYRING_SYSCALLS.items():
+        block = [(_BPF_LOAD_WORD, 0, 0, _SECCOMP_NUMBER_OFFSET)]
+        block += [
+            (_BPF_JUMP_IF_EQUAL, len(numbers) - index, 0, number)
+            for index, number in enumerate(numbers)
+        ]
+        block += [(_BPF_RETURN, 0, 0, _SECCOMP_ALLOW), (_BPF_RETURN, 0, 0, _SECCOMP_REFUSE)]
+        instructions.append((_BPF_JUMP_IF_EQUAL, 0, len(block), arch))
+        instructions += block
+    instructions.append((_BPF_RETURN, 0, 0, _SECCOMP_REFUSE))
+    return instructions
+
+
+def _close_keyrings() -> None:
+    """Keep the command from the kernel's keyrings, before it exists (TASK-0062). No namespace
+    holds them apart: this process inherited the session keyring of whoever started the jail,
+    and possessing it reads the keys in it. A no-op on Darwin, which has none.
+
+    Two things, on Linux. A new, empty session keyring of this jail's own, so nothing in the
+    jail possesses the starter's, the kernel's own use of it on the command's behalf included.
+    Best effort: the kernel may have no keyrings, or the user no key quota left. Then the
+    guarantee: a seccomp filter, inherited by every process of the jail and never removable,
+    that refuses `add_key`, `request_key` and `keyctl`, so no key is read by its serial number
+    and none passes from one jail to another.
+
+    Raises:
+        _NotProtectedError: this machine's syscall numbers are not listed, or `prctl` refused
+            the filter.
+    """
+    if sys.platform == "darwin":
+        return
+    machine = os.uname().machine
+    if machine not in _NATIVE_ARCHES:
+        raise _NotProtectedError(
+            f"brig has no keyring syscall numbers for this machine ({machine}), so it cannot "
+            "keep the command from the host's keys: add them to brig's supervisor"
+        )
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall(
+        ctypes.c_long(_KEYRING_SYSCALLS[_NATIVE_ARCHES[machine]][2]),
+        ctypes.c_long(_KEYCTL_JOIN_SESSION_KEYRING),
+        None,
+    )
+    instructions = _keyring_filter()
+    array = (_BpfInstruction * len(instructions))(
+        *(_BpfInstruction(*instruction) for instruction in instructions)
+    )
+    program = _BpfProgram(len(instructions), array)
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise _NotProtectedError(
+            f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(ctypes.get_errno())}"
+        )
+    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(program), 0, 0) != 0:
+        raise _NotProtectedError(f"prctl(PR_SET_SECCOMP) failed: {os.strerror(ctypes.get_errno())}")
 
 
 def _read_exec_request() -> tuple[list[str], dict[str, str], int | None, int, bool]:
@@ -400,8 +529,9 @@ def _reap_until_gone(child_pid: int) -> int:
 
 def _main() -> None:
     """Run the supervisor's one journey: make this process unreachable from the command, take
-    `SIGTERM`/`SIGINT` before anything else, read the exec request, start the command (forwarding
-    any signal that came first), report it started, reap until nothing remains, report it done.
+    `SIGTERM`/`SIGINT` before anything else, keep the command from the kernel's keyrings
+    (`_close_keyrings`), read the exec request, start the command (forwarding any signal that came
+    first), report it started, reap until nothing remains, report it done.
 
     The handlers go in first because a PID 1 drops, at send time, any signal it has no handler
     for, blocked or not (TASK-0030): a `SIGINT` sent before the command existed was lost while
@@ -425,6 +555,7 @@ def _main() -> None:
 
     for forwarded in (signal.SIGTERM, signal.SIGINT):
         signal.signal(forwarded, forward)
+    _close_keyrings()
     _start_freezer()
     argv, env, bridge_port, bridge_limit, inherited = _read_exec_request()
     if bridge_port is None:
