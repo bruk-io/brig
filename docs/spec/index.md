@@ -419,7 +419,25 @@ a value that means "unknown" is infra's own sentinel, translated at presentation
   Linux; `ptrace(PT_DENY_ATTACH, 0, 0, 0)` on Darwin) before the command
   exists, and the bwrap compile drops every capability (`--cap-drop ALL`): the command can
   neither reopen the supervisor's fds through `/proc/1` (absent on Darwin) nor ptrace it, so the
-  exit code the host reports is the one `waitpid(2)` gave (decision-0006, decision-0010).
+  exit code the host reports is the one `waitpid(2)` gave (decision-0006, decision-0010). On
+  Linux it also keeps the command from the kernel's keyrings, which no namespace holds apart
+  (TASK-0062). It joins a session keyring of the jail's own, in place of the one inherited from
+  whoever started it, and refuses to start the command where the join fails for any reason but
+  the kernel having no keyrings (`ENOSYS`): a used up key quota, or a seccomp filter around brig
+  that refuses `keyctl` (a container's default profile, or an enclosing brig jail's, so a brig
+  jail does not nest). Then a seccomp filter on every process of the jail fails these with
+  `EPERM`: `add_key`, `request_key` and `keyctl`; a `setsockopt` that keys an `AF_ALG` socket by
+  a key's serial number (`SOL_ALG`, `ALG_SET_KEY_BY_KEY_SERIAL`), which puts a key to use with
+  none of the three, possessed or not; every `setsockopt` made through `socketcall` (i386,
+  ppc64le, s390x), whose arguments are in memory, where the filter cannot read them, so a
+  program whose C library sets socket options that way cannot set them; `io_uring_setup`, since
+  a ring makes that `setsockopt` where no filter sees it, so a program in a jail has no
+  `io_uring`; and every syscall of an architecture whose numbers brig does not list. `AF_ALG`
+  keyed with bytes still works. It refuses to start the command where it cannot install the
+  filter, a machine whose syscall numbers it does not list included. `/proc/keys` in the jail
+  still lists the serial number and description, never the payload, of each key the jail's uid
+  may view. *Held by* `tests/e2e/test_keyring_battery.py`, whose `AF_ALG` cases skip on a kernel
+  that has no `AF_ALG`.
 
 Not yet built: `tether.py` and `sandbox_exec.py`.
 
