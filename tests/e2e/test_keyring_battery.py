@@ -422,28 +422,46 @@ def _join_errno() -> int:
     return subprocess.run(command, timeout=20).returncode
 
 
+def _fill_key_quota(fillers: list[int]) -> int:
+    """Add keys to the session keyring until the quota refuses one, appending each serial number
+    to `fillers`: how many were added.
+
+    Raises:
+        OSError: the kernel refused a key for a reason other than the quota.
+    """
+    add_key = _SYSCALLS[platform.machine()][0]
+    before = len(fillers)
+    while True:
+        name = f"brig-filler-{os.getpid()}-{len(fillers)}".encode()
+        try:
+            fillers.append(_syscall(add_key, b"user", name, b"x", 1, _SESSION_KEYRING))
+        except OSError as error:
+            if error.errno != errno.EDQUOT:
+                raise
+            return len(fillers) - before
+
+
 @pytest.fixture
 def full_key_quota() -> Iterator[None]:
     """Use up this user's key quota, so that none of its processes can make a session keyring,
     and free it again after.
 
-    Raises:
-        OSError: the kernel refused a key for a reason other than the quota.
+    The kernel frees the keys of a dropped keyring later, on its own, so the quota can open up
+    again just after it was filled: it is filled until a pause frees nothing.
     """
     if os.getuid() == 0 or int(Path("/proc/sys/kernel/keys/maxkeys").read_text()) > 10_000:
         pytest.skip("this user's key quota is too large to use up (run the tests as a user)")
-    add_key, _, keyctl = _SYSCALLS[platform.machine()]
+    keyctl = _SYSCALLS[platform.machine()][2]
     _syscall(keyctl, _JOIN_SESSION_KEYRING, None)
     fillers: list[int] = []
     try:
+        _fill_key_quota(fillers)
+        deadline = time.monotonic() + 30
         while True:
-            name = f"brig-filler-{os.getpid()}-{len(fillers)}".encode()
-            try:
-                fillers.append(_syscall(add_key, b"user", name, b"x", 1, _SESSION_KEYRING))
-            except OSError as error:
-                if error.errno != errno.EDQUOT:
-                    raise
+            time.sleep(1)
+            if not _fill_key_quota(fillers):
                 break
+            assert time.monotonic() < deadline, "the quota does not stay used up"
         assert _join_errno() == errno.EDQUOT, "the quota is not used up"
         yield
     finally:
